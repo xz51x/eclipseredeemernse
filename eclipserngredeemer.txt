@@ -1,0 +1,1401 @@
+--[[
+  Clipse Hub — SAB codes-only
+  - Submit ONLY when fragment count hits wordCount
+  - Invalid does NOT lock the code out — keeps redeeming
+  - Armed window: do not strip real code words
+  - Test sender respects wordCount
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+if not LP then
+	repeat task.wait() until Players.LocalPlayer
+	LP = Players.LocalPlayer
+end
+
+if _G.__NoxRedeemerCleanup then
+	pcall(_G.__NoxRedeemerCleanup)
+end
+
+local conns, guis = {}, {}
+local function track(c)
+	if c then
+		conns[#conns + 1] = c
+	end
+	return c
+end
+
+local CFG_FILE = "noxious_redeemer.json"
+local Cfg = {
+	auto = true,
+	wordCount = 3,
+	pos = nil,
+}
+pcall(function()
+	if isfile and isfile(CFG_FILE) then
+		local d = HttpService:JSONDecode(readfile(CFG_FILE))
+		if type(d) == "table" then
+			for k, v in pairs(d) do
+				Cfg[k] = v
+			end
+		end
+	end
+end)
+Cfg.wordCount = math.clamp(math.floor(tonumber(Cfg.wordCount) or 3), 1, 4)
+
+local function saveCfg()
+	pcall(function()
+		if writefile then
+			writefile(CFG_FILE, HttpService:JSONEncode(Cfg))
+		end
+	end)
+end
+
+local C = {
+	Bg = Color3.fromRGB(18, 12, 28),
+	Panel = Color3.fromRGB(28, 18, 42),
+	Raise = Color3.fromRGB(42, 28, 64),
+	Line = Color3.fromRGB(70, 48, 100),
+	Accent = Color3.fromRGB(170, 110, 255),
+	AccentDim = Color3.fromRGB(130, 80, 220),
+	Text = Color3.fromRGB(255, 255, 255),
+	Sub = Color3.fromRGB(255, 255, 255),
+	Ok = Color3.fromRGB(120, 255, 180),
+	Bad = Color3.fromRGB(255, 110, 110),
+	Warn = Color3.fromRGB(255, 200, 90),
+}
+local FONT, FONTB, FONTX = Enum.Font.GothamMedium, Enum.Font.GothamBold, Enum.Font.GothamBlack
+
+local function mk(cls, props, parent)
+	local o = Instance.new(cls)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+local function corner(o, r)
+	return mk("UICorner", { CornerRadius = UDim.new(0, r or 10) }, o)
+end
+local function stroke(o, col, th, tr)
+	return mk("UIStroke", {
+		Color = col or C.Line,
+		Thickness = th or 1,
+		Transparency = tr or 0.25,
+	}, o)
+end
+local function pad(o, l, r, t, b)
+	return mk("UIPadding", {
+		PaddingLeft = UDim.new(0, l or 0),
+		PaddingRight = UDim.new(0, r or 0),
+		PaddingTop = UDim.new(0, t or 0),
+		PaddingBottom = UDim.new(0, b or 0),
+	}, o)
+end
+local function tw(o, props, t)
+	TweenService:Create(o, TweenInfo.new(t or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local ST = {
+	auto = true,
+	wordCount = Cfg.wordCount,
+	fragments = {},
+	hooked = 0,
+	lastRemote = "",
+	lastText = "",
+	lastCode = "",
+	lastResult = "—",
+	submitting = false,
+	seen = {},
+	log = {},
+	alive = true,
+	dryRun = false,
+	armedUntil = 0,
+	testLive = false,
+}
+
+local refreshUI, fragmentLbl, showToast
+
+local function setStatusFragments()
+	if fragmentLbl then
+		fragmentLbl.Text = tostring(#ST.fragments) .. "/" .. tostring(ST.wordCount)
+	end
+end
+
+local function resetFragments(reason)
+	ST.fragments = {}
+	ST.submitting = false
+	ST.lastResult = "reset"
+	setStatusFragments()
+	if refreshUI then
+		refreshUI()
+	end
+	print("[clipse-redeemer] reset", reason or "")
+end
+local function stripRich(s)
+	s = tostring(s or "")
+	s = s:gsub("<[^>]->", "")
+	s = s:gsub("&nbsp;", " "):gsub("&amp;", "&"):gsub("&lt;", "<"):gsub("&gt;", ">")
+	return (s:gsub("%s+", " "):match("^%s*(.-)%s*$")) or ""
+end
+
+local function classifyResult(text)
+	local low = stripRich(text):lower()
+	if low == "" then
+		return nil
+	end
+	if low:find("sold out", 1, true) then
+		return "sold out"
+	end
+	if low:find("already redeemed", 1, true) or low:find("already claimed", 1, true)
+		or low:find("already used", 1, true) then
+		return "already redeemed"
+	end
+	if low:find("invalid", 1, true) or low:find("not valid", 1, true)
+		or low:find("doesn't exist", 1, true) or low:find("does not exist", 1, true)
+		or low:find("wrong code", 1, true) then
+		return "invalid"
+	end
+	if low:find("rate limit", 1, true) or low:find("too fast", 1, true)
+		or low:find("cooldown", 1, true) or low:find("please wait", 1, true) then
+		return "rate limited"
+	end
+	if low:find("success", 1, true) or low:find("redeemed", 1, true)
+		or low:find("claimed", 1, true) or low:find("received", 1, true)
+		or low:find("spawned", 1, true) or low:find("you got", 1, true) then
+		return "success"
+	end
+	return nil
+end
+
+local function pushLog(code, result)
+	table.insert(ST.log, 1, { code = tostring(code), result = tostring(result) })
+	while #ST.log > 10 do
+		table.remove(ST.log)
+	end
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+local function isPureCue(text)
+	local low = stripRich(text):lower()
+	low = low:gsub("[%p]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or low
+	return low == "use code" or low == "code is" or low == "the code is"
+		or low == "codes are" or low == "use code:" or low == "code:"
+		or low == "redeem" or low == "code" or low == "new code"
+		or low == "teh code is" or low == "the code"
+end
+
+local function isAnnouncementCodeCue(text)
+	local low = stripRich(text):lower()
+	if low:find("use code", 1, true) or low:find("code is", 1, true)
+		or low:find("the code is", 1, true) or low:find("codes are", 1, true)
+		or low:find("redeem code", 1, true) or low:find("promo code", 1, true)
+	then
+		return true
+	end
+	return false
+end
+
+local CUE_WORDS = {
+	code = true, is = true, use = true, the = true, a = true, to = true,
+	redeem = true, promo = true, word = true, words = true, now = true,
+	go = true, new = true, next = true, free = true, are = true, teh = true,
+}
+
+local function extractWords(text, armed)
+	text = stripRich(text)
+	local words = {}
+	for token in text:gmatch("[%w_%-]+") do
+		if #token >= 1 and #token <= 32 then
+			local low = token:lower()
+			if armed then
+				if not (isPureCue(text) and CUE_WORDS[low]) then
+					if not CUE_WORDS[low] or not isAnnouncementCodeCue(text) then
+						words[#words + 1] = token:upper()
+					elseif not CUE_WORDS[low] then
+						words[#words + 1] = token:upper()
+					end
+				end
+			else
+				if not CUE_WORDS[low] then
+					words[#words + 1] = token:upper()
+				end
+			end
+		end
+	end
+	return words
+end
+
+local function extractCodeTokens(text, armed)
+	text = stripRich(text)
+	if text == "" then
+		return {}
+	end
+	if isPureCue(text) then
+		return {}
+	end
+	local words = {}
+	for token in text:gmatch("[%w_%-]+") do
+		if #token >= 1 and #token <= 32 then
+			local low = token:lower()
+			if armed then
+				if not CUE_WORDS[low] then
+					words[#words + 1] = token:upper()
+				end
+			else
+				if not CUE_WORDS[low] then
+					words[#words + 1] = token:upper()
+				end
+			end
+		end
+	end
+	if armed and #words == 0 then
+		local only = text:match("^%s*([%w_%-]+)%s*$")
+		if only and not CUE_WORDS[only:lower()] then
+			words[1] = only:upper()
+		elseif only and armed and #text < 40 then
+			words[1] = only:upper()
+		end
+	end
+	return words
+end
+
+local function extractFullCode(text)
+	text = stripRich(text)
+	if text == "" then
+		return nil
+	end
+	local low = text:lower()
+	if low:find("sold out", 1, true) or low:find("already redeemed", 1, true)
+		or low:find("invalid", 1, true) or low:find("spawned", 1, true) then
+		return nil
+	end
+	local patterns = {
+		"[Cc]ode%s*[Ii][Ss]%s*[:%-=]?%s*([%w_%-]+)",
+		"[Uu]se%s+[Cc]ode%s*[:%-=]?%s*([%w_%-]+)",
+		"[Cc]ode%s*[:%-=]%s*([%w_%-]+)",
+		"[Rr]edeem%s*[:%-=]?%s*([%w_%-]+)",
+	}
+	for _, pat in ipairs(patterns) do
+		local m = text:match(pat)
+		if m and #m >= 2 and #m <= 48 then
+			return m:upper():gsub("%s+", "")
+		end
+	end
+	return nil
+end
+local cache = { box = nil, btn = nil, root = nil }
+
+local function warmCodes()
+	local pg = LP:FindFirstChild("PlayerGui")
+	if not pg then
+		return false
+	end
+	local codes = pg:FindFirstChild("Codes")
+	if not codes then
+		for _, ch in ipairs(pg:GetChildren()) do
+			local n = string.lower(ch.Name)
+			if n:find("code", 1, true) or n:find("redeem", 1, true) or n:find("promo", 1, true) then
+				codes = ch
+				break
+			end
+		end
+	end
+	if not codes then
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextBox") then
+				local hint = (tostring(d.PlaceholderText) .. " " .. d.Name):lower()
+				if hint:find("code", 1, true) or hint:find("redeem", 1, true) then
+					codes = d:FindFirstAncestorOfClass("ScreenGui")
+					if codes then
+						break
+					end
+				end
+			end
+		end
+	end
+	if not codes then
+		return false
+	end
+	pcall(function()
+		codes.Enabled = true
+	end)
+	if cache.box and cache.box.Parent and cache.btn and cache.btn.Parent and cache.root == codes then
+		return true
+	end
+	local box, btn = nil, nil
+	for _, d in ipairs(codes:GetDescendants()) do
+		if not box and d:IsA("TextBox") then
+			box = d
+		end
+		if not btn and (d:IsA("TextButton") or d:IsA("ImageButton") or d:IsA("GuiButton")) then
+			local n = string.lower(d.Name)
+			if n == "confirm" or n == "submit" or n == "redeem"
+				or n:find("confirm", 1, true) or n:find("submit", 1, true) or n:find("redeem", 1, true) then
+				btn = d
+			end
+		end
+		if box and btn then
+			break
+		end
+	end
+	if box and not btn then
+		for _, d in ipairs(codes:GetDescendants()) do
+			if d:IsA("TextButton") or d:IsA("ImageButton") or d:IsA("GuiButton") then
+				btn = d
+				break
+			end
+		end
+	end
+	cache.box, cache.btn, cache.root = box, btn, codes
+	return box ~= nil and btn ~= nil
+end
+
+local function uiBusy()
+	if not cache.btn then
+		return false
+	end
+	local t = ""
+	pcall(function()
+		t = string.lower(cache.btn.Text or "")
+	end)
+	return t:find("redeeming", 1, true) or t:find("loading", 1, true)
+end
+
+local function submitCode(code)
+	code = tostring(code or ""):upper():gsub("%s+", ""):gsub("[^%w_%-]", "")
+	if code == "" or #code < 1 then
+		return false, "empty"
+	end
+	if ST.dryRun then
+		ST.lastCode = code
+		ST.lastResult = "TEST ok"
+		pushLog(code, "TEST (not sent)")
+		print("[clipse-redeemer] TEST would submit:", code)
+		return true, "dry"
+	end
+	local seenAt = ST.seen[code]
+	if seenAt and (os.clock() - seenAt) < 20 then
+		local prev = ST.seenResult and ST.seenResult[code]
+		if prev == "sold out" or prev == "already redeemed" or prev == "success" then
+			return false, "dup"
+		end
+	end
+	if ST.submitting then
+		return false, "busy"
+	end
+
+	ST.submitting = true
+	ST.lastCode = code
+	ST.lastResult = "…"
+	if showToast then
+		showToast("SUBMITTING  " .. code, C.Warn)
+	end
+	if refreshUI then
+		refreshUI()
+	end
+
+	local btnBefore, textBefore = nil, ST.lastText
+	local ok, err = pcall(function()
+		if not warmCodes() then
+			error("Codes UI missing")
+		end
+		local t0 = os.clock()
+		while uiBusy() and (os.clock() - t0) < 1.2 do
+			task.wait()
+		end
+		local box, btn = cache.box, cache.btn
+		pcall(function()
+			btnBefore = btn.Text
+		end)
+		box.Text = code
+		local fs = firesignal or (debug and debug.firesignal)
+		if type(fs) == "function" then
+			pcall(fs, box.FocusLost, true)
+		end
+		if btn then
+			pcall(function()
+				btn.Active = true
+				if btn.Activate then
+					btn:Activate()
+				end
+			end)
+		end
+	end)
+
+	if not ok then
+		ST.lastResult = "fail"
+		ST.submitting = false
+		pushLog(code, tostring(err))
+		if showToast then
+			showToast("SUBMIT FAILED  " .. tostring(err):sub(1, 70), C.Bad)
+		end
+		return false, tostring(err)
+	end
+
+	do
+		task.wait(0.3)
+		local reacted = uiBusy()
+			or (cache.btn and cache.btn.Text ~= btnBefore)
+			or (cache.box and cache.box.Text ~= code)
+			or ST.lastText ~= textBefore
+		if not reacted and cache.btn then
+			local fs = firesignal or (debug and debug.firesignal)
+			if type(fs) == "function" then
+				pcall(fs, cache.btn.Activated)
+				pcall(fs, cache.btn.MouseButton1Click)
+			end
+		end
+	end
+
+	local result = nil
+	local t1 = os.clock()
+	while (os.clock() - t1) < 2.0 do
+		task.wait(0.08)
+		local c1 = cache.btn and classifyResult(cache.btn.Text or "")
+		local c2 = classifyResult(ST.lastText)
+		result = c1 or c2
+		if result then
+			break
+		end
+	end
+	result = result or "sent"
+	ST.lastResult = result
+	ST.submitting = false
+
+	ST.seenResult = ST.seenResult or {}
+	ST.seenResult[code] = result
+	if result == "sold out" or result == "already redeemed" or result == "success" then
+		ST.seen[code] = os.clock()
+	else
+		ST.seen[code] = nil
+	end
+
+	pushLog(code, result)
+	if showToast then
+		showToast(code .. "  →  " .. result, (result == "success") and C.Ok or C.Warn)
+	end
+	if refreshUI then
+		refreshUI()
+	end
+	return true, result
+end
+
+local function trySubmitBuffer()
+	local need = ST.wordCount
+	if #ST.fragments < need then
+		setStatusFragments()
+		if refreshUI then
+			refreshUI()
+		end
+		return
+	end
+	local parts = {}
+	for i = 1, need do
+		parts[i] = ST.fragments[i]
+	end
+	local code = table.concat(parts, "")
+	ST.fragments = {}
+	ST.armedUntil = 0
+	setStatusFragments()
+	if ST.auto then
+		local stamp = ST._cueStamp
+		task.spawn(function()
+			submitCode(code)
+			if ST._cueStamp == stamp then
+				ST.fragments = {}
+				ST.armedUntil = 0
+				setStatusFragments()
+				if refreshUI then
+					refreshUI()
+				end
+			end
+		end)
+	else
+		ST.lastCode = code
+		ST.lastResult = "buffered (auto off)"
+		if refreshUI then
+			refreshUI()
+		end
+	end
+end
+
+local function pushFragment(word)
+	word = tostring(word or ""):upper():gsub("%s+", ""):gsub("[^%w_%-]", "")
+	if word == "" then
+		return
+	end
+	if #ST.fragments >= ST.wordCount then
+		return
+	end
+	ST.fragments[#ST.fragments + 1] = word
+	ST.lastFragAt = os.clock()
+	ST.armedUntil = os.clock() + 45
+	print("[clipse-redeemer] frag", #ST.fragments, "/", ST.wordCount, word)
+	setStatusFragments()
+	if #ST.fragments >= ST.wordCount then
+		trySubmitBuffer()
+	elseif refreshUI then
+		refreshUI()
+	end
+end
+local hookedSet = {}
+
+local function onNotifyPayload(...)
+	if not ST.alive then
+		return
+	end
+	local packed = table.pack(...)
+	local text = nil
+	for i = 1, packed.n do
+		local v = packed[i]
+		if type(v) == "string" and #v > 0 then
+			text = v
+			break
+		elseif type(v) == "table" then
+			text = v.Text or v.Message or v.Content or v.message or v.text
+			if type(text) == "string" and #text > 0 then
+				break
+			end
+			text = nil
+		end
+	end
+	if not text then
+		return
+	end
+	text = stripRich(text)
+	if text == "" then
+		return
+	end
+
+	do
+		local now = os.clock()
+		if text == ST._lastFeedText and now - (ST._lastFeedAt or 0) < 0.35 then
+			return
+		end
+		ST._lastFeedText, ST._lastFeedAt = text, now
+	end
+	ST.lastText = text
+	print("[clipse-redeemer] announce:", text:sub(1, 120))
+	if ST._testing and showToast then
+		showToast("TEST  " .. text:sub(1, 90), C.AccentDim)
+	end
+
+	local res = classifyResult(text)
+	if res then
+		if ST.lastCode ~= "" and (ST.lastResult == "sent" or ST.lastResult == "…") then
+			ST.lastResult = res
+			ST.seenResult = ST.seenResult or {}
+			ST.seenResult[ST.lastCode] = res
+			if res == "sold out" or res == "already redeemed" or res == "success" then
+				ST.seen[ST.lastCode] = os.clock()
+			else
+				ST.seen[ST.lastCode] = nil
+			end
+			pushLog(ST.lastCode, res)
+		end
+		return
+	end
+
+	local armed = os.clock() < ST.armedUntil
+	local cue = isAnnouncementCodeCue(text) or isPureCue(text)
+
+	if showToast and not ST._testing then
+		if cue or armed then
+			showToast("HEARD  " .. text:sub(1, 90), C.Ok)
+		else
+			showToast("SEEN  " .. text:sub(1, 90), C.Sub)
+		end
+	end
+
+	if cue then
+		ST.fragments = {}
+		ST._cueStamp = (ST._cueStamp or 0) + 1
+		ST._cueRemote = ST._fromRemote
+		ST.armedUntil = os.clock() + 45
+		armed = true
+		setStatusFragments()
+	end
+
+	if not cue and armed and ST._fromRemote and ST._cueRemote and ST._fromRemote ~= ST._cueRemote then
+		return
+	end
+
+	if not cue and not armed then
+		return
+	end
+
+	if ST.wordCount <= 1 then
+		local full = extractFullCode(text)
+		local tokens = extractCodeTokens(text, true)
+		local w = full or tokens[1]
+		if w and ST.auto then
+			task.spawn(function()
+				submitCode(w)
+			end)
+		end
+		if refreshUI then
+			refreshUI()
+		end
+		return
+	end
+
+	local tokens = extractCodeTokens(text, true)
+	if isPureCue(text) then
+		if refreshUI then
+			refreshUI()
+		end
+		return
+	end
+	for _, w in ipairs(tokens) do
+		if #ST.fragments >= ST.wordCount then
+			break
+		end
+		pushFragment(w)
+	end
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+local function isTopAnnouncement(...)
+	local args = table.pack(...)
+	if args.n == 0 or typeof(args[1]) ~= "string" then
+		return false
+	end
+	if args[4] == "Top" then
+		return true
+	end
+	local positions = { Top = true, Bottom = true, Left = true, Right = true, Center = true, Middle = true }
+	for i = 2, args.n do
+		local a = args[i]
+		if typeof(a) == "string" then
+			if a:find("Sounds%.") or a:find("rbxassetid") or positions[a] then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function resolveNotifyRemote(Net)
+	local getupvalues_ = (debug and debug.getupvalues) or getupvalues
+	local function remotesOf(func)
+		local out = {}
+		if type(getupvalues_) ~= "function" then
+			return out
+		end
+		local ok, ups = pcall(getupvalues_, func)
+		if ok and ups then
+			for _, v in pairs(ups) do
+				if typeof(v) == "Instance"
+					and (v:IsA("RemoteEvent") or v:IsA("UnreliableRemoteEvent"))
+					and v.Parent == Net then
+					out[#out + 1] = v
+				end
+			end
+		end
+		return out
+	end
+	local ok, mod = pcall(function()
+		local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+		if not controllers then
+			for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+				if d.Name == "Controllers" then
+					controllers = d
+					break
+				end
+			end
+		end
+		if not controllers then
+			return nil
+		end
+		local nc = controllers:FindFirstChild("NotificationController", true)
+		if nc and nc:IsA("ModuleScript") then
+			return require(nc)
+		end
+		return nil
+	end)
+	if ok and type(mod) == "table" and type(mod.Start) == "function" then
+		local list = remotesOf(mod.Start)
+		if list[1] then
+			return list[1]
+		end
+	end
+	return nil
+end
+
+local function attachRemote(remote)
+	if not remote or hookedSet[remote] then
+		return
+	end
+	if not (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
+		return
+	end
+	hookedSet[remote] = true
+	ST.hooked = ST.hooked + 1
+	track(remote.OnClientEvent:Connect(function(...)
+		ST.lastRemote = remote.Name
+		ST._fromRemote = remote
+		pcall(onNotifyPayload, ...)
+		ST._fromRemote = nil
+	end))
+end
+
+local function installListener()
+	local packages = ReplicatedStorage:WaitForChild("Packages", 10)
+	local Net = packages and packages:WaitForChild("Net", 10)
+	if not Net then
+		print("[clipse-redeemer] Packages.Net not found")
+		ST.lastRemote = "no Net folder"
+		if refreshUI then
+			refreshUI()
+		end
+		return
+	end
+	local main = resolveNotifyRemote(Net)
+	if main then
+		attachRemote(main)
+		print("[clipse-redeemer] notify remote:", main.Name)
+	end
+	for _, d in ipairs(Net:GetDescendants()) do
+		attachRemote(d)
+	end
+	track(Net.DescendantAdded:Connect(attachRemote))
+	print("[clipse-redeemer] hooked Net remotes:", ST.hooked)
+	if refreshUI then
+		refreshUI()
+	end
+end
+local host = (gethui and gethui()) or CoreGui
+pcall(function()
+	for _, par in ipairs({ host, LP:FindFirstChild("PlayerGui") }) do
+		if par then
+			local old = par:FindFirstChild("ClipseHubUI")
+			if old then
+				old:Destroy()
+			end
+		end
+	end
+end)
+
+local gui = mk("ScreenGui", {
+	Name = "ClipseHubUI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 999980,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, nil)
+pcall(function()
+	gui.Parent = host
+end)
+if not gui.Parent then
+	gui.Parent = LP:WaitForChild("PlayerGui")
+end
+guis[#guis + 1] = gui
+
+local toast = mk("TextLabel", {
+	Name = "Toast",
+	Size = UDim2.new(0, 440, 0, 38),
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0, 70),
+	BackgroundColor3 = C.Panel,
+	BackgroundTransparency = 0.08,
+	Text = "",
+	TextColor3 = C.Text,
+	Font = FONTB,
+	TextSize = 15,
+	TextWrapped = true,
+	Visible = false,
+	BorderSizePixel = 0,
+}, gui)
+corner(toast, 10)
+stroke(toast, C.Accent, 1.2, 0.3)
+local toastTok = 0
+showToast = function(text, col)
+	toastTok = toastTok + 1
+	local my = toastTok
+	toast.Text = tostring(text)
+	toast.TextColor3 = col or C.Text
+	toast.Visible = true
+	task.delay(4, function()
+		if my == toastTok then
+			pcall(function()
+				toast.Visible = false
+			end)
+		end
+	end)
+end
+
+local IS_MOBILE = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local WIN_W, WIN_H = IS_MOBILE and 250 or 290, IS_MOBILE and 330 or 400
+pcall(function()
+	local vs = workspace.CurrentCamera.ViewportSize
+	WIN_H = math.min(WIN_H, vs.Y - 20)
+	WIN_W = math.min(WIN_W, vs.X - 20)
+end)
+local root = mk("Frame", {
+	Name = "Window",
+	Size = UDim2.fromOffset(WIN_W, WIN_H),
+	Position = Cfg.pos and UDim2.new(Cfg.pos[1], Cfg.pos[2], Cfg.pos[3], Cfg.pos[4])
+		or (IS_MOBILE and UDim2.new(0, 8, 0, 40) or UDim2.new(0, 20, 0.5, -WIN_H / 2)),
+	BackgroundColor3 = C.Bg,
+	BorderSizePixel = 0,
+	Active = true,
+}, gui)
+corner(root, 14)
+stroke(root, C.Accent, 1.4, 0.4)
+mk("Frame", {
+	Size = UDim2.new(1, 0, 0, 3),
+	BackgroundColor3 = C.Accent,
+	BorderSizePixel = 0,
+}, root)
+
+local header = mk("Frame", {
+	Size = UDim2.new(1, 0, 0, 56),
+	Position = UDim2.fromOffset(0, 4),
+	BackgroundTransparency = 1,
+	Active = true,
+}, root)
+
+local badge = mk("Frame", {
+	Size = UDim2.fromOffset(36, 36),
+	Position = UDim2.fromOffset(14, 10),
+	BackgroundColor3 = C.Accent,
+	BorderSizePixel = 0,
+}, header)
+corner(badge, 10)
+mk("TextLabel", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Text = "E",
+	Font = FONTX,
+	TextSize = 17,
+	TextColor3 = C.Bg,
+}, badge)
+
+mk("TextLabel", {
+	Size = UDim2.new(1, -120, 0, 20),
+	Position = UDim2.fromOffset(60, 10),
+	BackgroundTransparency = 1,
+	Text = "CLIPSE HUB",
+	Font = FONTX,
+	TextSize = 14,
+	TextColor3 = C.Text,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+local subLbl = mk("TextLabel", {
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Size = UDim2.new(1, -120, 0, 16),
+	Position = UDim2.fromOffset(60, 30),
+	BackgroundTransparency = 1,
+	Text = "CODE REDEEMER",
+	Font = FONT,
+	TextSize = 11,
+	TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+
+local minBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(28, 28),
+	Position = UDim2.new(1, -72, 0, 14),
+	BackgroundColor3 = C.Raise,
+	Text = "–",
+	Font = FONTB,
+	TextSize = 18,
+	TextColor3 = C.Sub,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, header)
+corner(minBtn, 8)
+
+local closeBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(28, 28),
+	Position = UDim2.new(1, -40, 0, 14),
+	BackgroundColor3 = C.Raise,
+	Text = "×",
+	Font = FONTB,
+	TextSize = 18,
+	TextColor3 = C.Bad,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, header)
+corner(closeBtn, 8)
+
+do
+	local dragging, startIn, startPos
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			startIn = input.Position
+			startPos = root.Position
+		end
+	end)
+	track(UserInputService.InputChanged:Connect(function(input)
+		if dragging
+			and (input.UserInputType == Enum.UserInputType.MouseMovement
+				or input.UserInputType == Enum.UserInputType.Touch)
+		then
+			local d = input.Position - startIn
+			root.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + d.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + d.Y
+			)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(input)
+		if dragging
+			and (input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch)
+		then
+			dragging = false
+			local rp = root.Position
+			Cfg.pos = { rp.X.Scale, rp.X.Offset, rp.Y.Scale, rp.Y.Offset }
+			saveCfg()
+		end
+	end))
+end
+
+local body = mk("ScrollingFrame", {
+	Size = UDim2.new(1, -20, 1, -68),
+	Position = UDim2.fromOffset(10, 62),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	CanvasSize = UDim2.fromOffset(0, 452),
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = C.Accent,
+	ElasticBehavior = Enum.ElasticBehavior.WhenScrollable,
+}, root)
+
+local statusCard = mk("Frame", {
+	Size = UDim2.new(1, 0, 0, 78),
+	BackgroundColor3 = C.Panel,
+	BorderSizePixel = 0,
+}, body)
+corner(statusCard, 12)
+stroke(statusCard, C.Line, 1, 0.35)
+
+local statusDot = mk("Frame", {
+	Size = UDim2.fromOffset(9, 9),
+	Position = UDim2.fromOffset(14, 14),
+	BackgroundColor3 = C.Sub,
+	BorderSizePixel = 0,
+}, statusCard)
+corner(statusDot, 99)
+
+local statusLbl = mk("TextLabel", {
+	Size = UDim2.new(1, -36, 0, 16),
+	Position = UDim2.fromOffset(30, 11),
+	BackgroundTransparency = 1,
+	Text = "Listener…",
+	Font = FONTB,
+	TextSize = 12,
+	TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, statusCard)
+
+local detailLbl = mk("TextLabel", {
+	Size = UDim2.new(1, -20, 0, 44),
+	Position = UDim2.fromOffset(12, 30),
+	BackgroundTransparency = 1,
+	Text = "remotes 0",
+	Font = FONT,
+	TextSize = 11,
+	TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	TextWrapped = true,
+}, statusCard)
+
+local ctrlRow = mk("Frame", {
+	Size = UDim2.new(1, 0, 0, 36),
+	Position = UDim2.fromOffset(0, 88),
+	BackgroundTransparency = 1,
+}, body)
+
+fragmentLbl = mk("TextLabel", {
+	Size = UDim2.fromOffset(48, 32),
+	Position = UDim2.fromOffset(0, 2),
+	BackgroundColor3 = C.Panel,
+	Text = "0/3",
+	Font = FONTB,
+	TextSize = 13,
+	TextColor3 = C.Accent,
+	BorderSizePixel = 0,
+}, ctrlRow)
+corner(fragmentLbl, 8)
+stroke(fragmentLbl, C.Line, 1, 0.4)
+
+local resetBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(56, 32),
+	Position = UDim2.fromOffset(54, 2),
+	BackgroundColor3 = C.Raise,
+	Text = "Reset",
+	Font = FONTB,
+	TextSize = 12,
+	TextColor3 = C.Text,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, ctrlRow)
+corner(resetBtn, 8)
+stroke(resetBtn, C.Accent, 1, 0.55)
+
+local wordMinus = mk("TextButton", {
+	Size = UDim2.fromOffset(32, 32),
+	Position = UDim2.new(1, -120, 0, 2),
+	BackgroundColor3 = C.Raise,
+	Text = "−",
+	Font = FONTB,
+	TextSize = 16,
+	TextColor3 = C.Text,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, ctrlRow)
+corner(wordMinus, 8)
+
+local wordLbl = mk("TextLabel", {
+	Size = UDim2.fromOffset(48, 32),
+	Position = UDim2.new(1, -84, 0, 2),
+	BackgroundColor3 = C.Panel,
+	Text = "W 3",
+	Font = FONTB,
+	TextSize = 12,
+	TextColor3 = C.Text,
+	BorderSizePixel = 0,
+}, ctrlRow)
+corner(wordLbl, 8)
+stroke(wordLbl, C.Line, 1, 0.4)
+
+local wordPlus = mk("TextButton", {
+	Size = UDim2.fromOffset(32, 32),
+	Position = UDim2.new(1, -32, 0, 2),
+	BackgroundColor3 = C.Raise,
+	Text = "+",
+	Font = FONTB,
+	TextSize = 16,
+	TextColor3 = C.Text,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, ctrlRow)
+corner(wordPlus, 8)
+
+local function setWordCount(n)
+	ST.wordCount = math.clamp(math.floor(n), 1, 4)
+	Cfg.wordCount = ST.wordCount
+	wordLbl.Text = "W " .. tostring(ST.wordCount)
+	while #ST.fragments > ST.wordCount do
+		table.remove(ST.fragments)
+	end
+	setStatusFragments()
+	saveCfg()
+	if refreshUI then
+		refreshUI()
+	end
+end
+
+wordMinus.MouseButton1Click:Connect(function()
+	setWordCount(ST.wordCount - 1)
+end)
+wordPlus.MouseButton1Click:Connect(function()
+	setWordCount(ST.wordCount + 1)
+end)
+resetBtn.MouseButton1Click:Connect(function()
+	resetFragments("button")
+end)
+
+local autoBtn = mk("TextButton", {
+	Size = UDim2.new(1, 0, 0, 42),
+	Position = UDim2.fromOffset(0, 132),
+	BackgroundColor3 = C.Raise,
+	Text = "AUTO REDEEM: OFF",
+	Font = FONTB,
+	TextSize = 13,
+	TextColor3 = C.Text,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, body)
+corner(autoBtn, 11)
+stroke(autoBtn, C.Accent, 1.25, 0.45)
+
+local manualBox = mk("TextBox", {
+	Size = UDim2.new(1, -92, 0, 36),
+	Position = UDim2.fromOffset(0, 184),
+	BackgroundColor3 = C.Panel,
+	Text = "",
+	PlaceholderText = "manual code…",
+	PlaceholderColor3 = C.Sub,
+	TextColor3 = C.Text,
+	Font = FONT,
+	TextSize = 14,
+	ClearTextOnFocus = false,
+	BorderSizePixel = 0,
+}, body)
+corner(manualBox, 10)
+stroke(manualBox, C.Line, 1, 0.35)
+pad(manualBox, 10, 10, 0, 0)
+
+local manualBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(84, 36),
+	Position = UDim2.new(1, -84, 0, 184),
+	BackgroundColor3 = C.Accent,
+	Text = "REDEEM",
+	Font = FONTB,
+	TextSize = 12,
+	TextColor3 = C.Bg,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, body)
+corner(manualBtn, 10)
+
+mk("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 16),
+	Position = UDim2.fromOffset(2, 230),
+	BackgroundTransparency = 1,
+	Text = "LAST 10",
+	Font = FONTB,
+	TextSize = 11,
+	TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, body)
+
+local logCard = mk("Frame", {
+	Size = UDim2.new(1, 0, 0, 156),
+	Position = UDim2.fromOffset(0, 250),
+	BackgroundColor3 = C.Panel,
+	BorderSizePixel = 0,
+}, body)
+corner(logCard, 12)
+stroke(logCard, C.Line, 1, 0.35)
+
+local logLbl = mk("TextLabel", {
+	Size = UDim2.new(1, -16, 1, -12),
+	Position = UDim2.fromOffset(8, 6),
+	BackgroundTransparency = 1,
+	Text = "(empty)",
+	Font = FONT,
+	TextSize = 12,
+	TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	TextWrapped = true,
+}, logCard)
+
+refreshUI = function()
+	if ST.minimized then
+		subLbl.Text = (ST.auto and "ON" or "OFF") .. "  " .. #ST.fragments .. "/" .. ST.wordCount .. "  " .. tostring(ST.lastResult)
+	else
+		subLbl.Text = "CODE REDEEMER"
+	end
+	wordLbl.Text = "W " .. tostring(ST.wordCount)
+	setStatusFragments()
+	if ST.auto then
+		autoBtn.Text = "AUTO REDEEM: ON"
+		autoBtn.BackgroundColor3 = C.Accent
+		autoBtn.TextColor3 = C.Bg
+		statusDot.BackgroundColor3 = C.Ok
+		statusLbl.Text = "ON · submit at W" .. tostring(ST.wordCount)
+		statusLbl.TextColor3 = C.Ok
+	else
+		autoBtn.Text = "AUTO REDEEM: OFF"
+		autoBtn.BackgroundColor3 = C.Raise
+		autoBtn.TextColor3 = C.Text
+		statusDot.BackgroundColor3 = ST.hooked > 0 and C.Warn or C.Sub
+		statusLbl.Text = "AUTO OFF · collecting only"
+		statusLbl.TextColor3 = C.Sub
+	end
+	local fragStr = table.concat(ST.fragments, " ")
+	if fragStr == "" then
+		fragStr = "—"
+	end
+	detailLbl.Text = string.format(
+		"remotes %d · %s\nfrags [%s] · code %s → %s",
+		ST.hooked,
+		ST.lastRemote ~= "" and ST.lastRemote or "—",
+		fragStr,
+		ST.lastCode ~= "" and ST.lastCode or "—",
+		ST.lastResult
+	)
+	if #ST.log == 0 then
+		logLbl.Text = "(empty)"
+		logLbl.TextColor3 = C.Sub
+	else
+		local lines = {}
+		for i, e in ipairs(ST.log) do
+			lines[#lines + 1] = string.format("%d. %s  ·  %s", i, e.code, e.result)
+		end
+		logLbl.Text = table.concat(lines, "\n")
+		logLbl.TextColor3 = C.Text
+	end
+end
+
+autoBtn.MouseButton1Click:Connect(function()
+	ST.auto = not ST.auto
+	Cfg.auto = ST.auto
+	saveCfg()
+	refreshUI()
+end)
+
+manualBtn.MouseButton1Click:Connect(function()
+	task.spawn(function()
+		submitCode(manualBox.Text)
+	end)
+end)
+manualBox.FocusLost:Connect(function(enter)
+	if enter then
+		task.spawn(function()
+			submitCode(manualBox.Text)
+		end)
+	end
+end)
+
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	ST.minimized = minimized
+	refreshUI()
+	if minimized then
+		body.Visible = false
+		tw(root, { Size = UDim2.fromOffset(WIN_W, 62) }, 0.18)
+		minBtn.Text = "+"
+	else
+		body.Visible = true
+		tw(root, { Size = UDim2.fromOffset(WIN_W, WIN_H) }, 0.18)
+		minBtn.Text = "–"
+	end
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	if _G.__NoxRedeemerCleanup then
+		_G.__NoxRedeemerCleanup()
+	end
+end)
+
+local testBox = mk("TextBox", {
+	Size = UDim2.new(1, -136, 0, 30),
+	Position = UDim2.fromOffset(0, 412),
+	BackgroundColor3 = C.Panel,
+	Text = "Use code TESTCODE",
+	PlaceholderText = "fake announcement…",
+	PlaceholderColor3 = C.Sub,
+	TextColor3 = C.Text,
+	Font = FONT,
+	TextSize = 12,
+	ClearTextOnFocus = false,
+	BorderSizePixel = 0,
+}, body)
+corner(testBox, 8)
+stroke(testBox, C.Line, 1, 0.35)
+pad(testBox, 8, 8, 0, 0)
+
+local modeBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(70, 30),
+	Position = UDim2.new(1, -130, 0, 412),
+	BackgroundColor3 = C.Raise,
+	Text = "DRY RUN",
+	Font = FONTB,
+	TextSize = 11,
+	TextColor3 = C.Warn,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, body)
+corner(modeBtn, 8)
+stroke(modeBtn, C.Warn, 1, 0.5)
+
+local testBtn = mk("TextButton", {
+	Size = UDim2.fromOffset(56, 30),
+	Position = UDim2.new(1, -56, 0, 412),
+	BackgroundColor3 = C.AccentDim,
+	Text = "TEST",
+	Font = FONTB,
+	TextSize = 12,
+	TextColor3 = C.Bg,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, body)
+corner(testBtn, 8)
+
+function ST.test(text)
+	local oldAuto, oldDry = ST.auto, ST.dryRun
+	ST.auto = true
+	ST.dryRun = not ST.testLive
+	ST._lastFeedText = nil
+	ST._testing = true
+	pcall(onNotifyPayload, tostring(text or "Use code TESTCODE"))
+	ST._testing = false
+	ST.auto, ST.dryRun = oldAuto, oldDry
+	refreshUI()
+end
+
+modeBtn.MouseButton1Click:Connect(function()
+	ST.testLive = not ST.testLive
+	modeBtn.Text = ST.testLive and "LIVE" or "DRY RUN"
+	modeBtn.TextColor3 = ST.testLive and C.Bad or C.Warn
+end)
+testBtn.MouseButton1Click:Connect(function()
+	ST.test(testBox.Text)
+end)
+
+_G.ClipseHubTest = ST.test
+_G.ClipseHubFeed = function(text)
+	local oldAuto, oldDry = ST.auto, ST.dryRun
+	ST.auto = true
+	ST.dryRun = not ST.testLive
+	ST._lastFeedText = nil
+	ST._testing = true
+	pcall(onNotifyPayload, tostring(text or ""))
+	ST._testing = false
+	ST.auto, ST.dryRun = oldAuto, oldDry
+	refreshUI()
+end
+
+task.spawn(function()
+	while ST.alive do
+		task.wait(1)
+		if #ST.fragments > 0 and os.clock() - (ST.lastFragAt or 0) > 20 then
+			ST.fragments = {}
+			ST.armedUntil = 0
+			setStatusFragments()
+			if refreshUI then
+				refreshUI()
+			end
+			print("[clipse-redeemer] stale fragments cleared")
+		end
+	end
+end)
+
+setWordCount(Cfg.wordCount)
+task.spawn(installListener)
+refreshUI()
+print("[clipse-redeemer] ready · W", ST.wordCount, "· hooked", ST.hooked)
+
+_G.__NoxRedeemerCleanup = function()
+	ST.alive = false
+	for _, c in ipairs(conns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	conns = {}
+	for _, g in ipairs(guis) do
+		pcall(function()
+			g:Destroy()
+		end)
+	end
+	guis = {}
+	hookedSet = {}
+	_G.__NoxRedeemerCleanup = nil
+end
